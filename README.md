@@ -23,6 +23,10 @@ Paragonday replaces the clock question "what time is it?" with the one your body
 3. First launch: **right-click the app → Open → Open**. The app is not notarized yet, so macOS will warn on a normal double-click
 4. Grant location access when prompted (used only to compute sunrise/sunset), or pick **Use manual location…** from the menu
 
+### Nothing in the menu bar?
+
+On a MacBook with a camera notch, macOS hides menu bar items that don't fit to the right of the notch, without telling you or the app. When that happens to Paragonday it appears in the Dock instead — the badge shows the current reading and right-clicking the icon opens its menu — and explains why. Make room (quit a menu bar app you aren't using, or hold ⌘ and drag an icon out of the menu bar) and it moves back to the menu bar by itself.
+
 Requires macOS 14.0 or later. The release build is Apple Silicon (arm64); Intel Macs can build from source.
 
 ## Build from source

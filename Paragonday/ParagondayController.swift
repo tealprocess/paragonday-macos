@@ -46,9 +46,17 @@ final class ParagondayController: NSObject, CLLocationManagerDelegate {
     private var dualDisplayItem: NSMenuItem!
     private var utcRowToggleItem: NSMenuItem!
     private var utcRowItem: NSMenuItem!
+    private var quitItem: NSMenuItem!
 
     // Timer
     private var timer: Timer?
+
+    // Menu bar visibility (see statusItemIsBehindNotch)
+    private var dockFallbackActive = false
+    private var awaitingPermissionPrompt = false
+    private var didExplainHiddenItem = false
+    private var isExplainingHiddenItem = false
+    private var visibilityCheckScheduled = false
 
     // Location
     private let locationManager = CLLocationManager()
@@ -75,15 +83,20 @@ final class ParagondayController: NSObject, CLLocationManagerDelegate {
 
         timer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             self?.update()
+            self?.evaluateMenuBarVisibility()
         }
         if let timer = timer {
             RunLoop.main.add(timer, forMode: .common)
         }
+
+        observeStatusItemPlacement()
+        scheduleVisibilityCheck()
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: - Status item / menu
@@ -161,13 +174,137 @@ final class ParagondayController: NSObject, CLLocationManagerDelegate {
         aboutItem.target = self
         menu.addItem(aboutItem)
 
-        let quitItem = NSMenuItem(title: "Quit Paragonday",
-                                  action: #selector(quit),
-                                  keyEquivalent: "q")
+        quitItem = NSMenuItem(title: "Quit Paragonday",
+                              action: #selector(quit),
+                              keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    // MARK: - Menu bar visibility
+
+    /// macOS gives an app no say in whether its status item is actually shown.
+    /// On a display with a camera housing (the "notch"), items that don't fit
+    /// to the right of it are still created and laid out — underneath the
+    /// housing, where they can't be seen or clicked — and the app is told
+    /// nothing. Since this app has no other UI, that looks like it never
+    /// launched. Returns true when our item has ended up there.
+    private func statusItemIsBehindNotch() -> Bool {
+        guard let window = statusItem.button?.window,
+              let screen = window.screen ?? NSScreen.screens.first(where: {
+                  $0.frame.minX <= window.frame.midX && window.frame.midX < $0.frame.maxX
+              }),
+              let rightOfNotch = screen.auxiliaryTopRightArea else {
+            return false  // no notch on this display, or not laid out yet
+        }
+        return window.frame.minX < rightOfNotch.minX
+    }
+
+    private func observeStatusItemPlacement() {
+        let center = NotificationCenter.default
+        if let window = statusItem.button?.window {
+            for name in [NSWindow.didMoveNotification,
+                         NSWindow.didResizeNotification,
+                         NSWindow.didChangeScreenNotification] {
+                center.addObserver(self, selector: #selector(statusItemPlacementChanged),
+                                   name: name, object: window)
+            }
+        }
+        center.addObserver(self, selector: #selector(statusItemPlacementChanged),
+                           name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    }
+
+    @objc private func statusItemPlacementChanged() {
+        scheduleVisibilityCheck()
+    }
+
+    /// The menu bar re-lays items out in several steps (and our own title
+    /// changes resize the item), so wait for things to settle before judging.
+    private func scheduleVisibilityCheck() {
+        guard !visibilityCheckScheduled else { return }
+        visibilityCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self = self else { return }
+            self.visibilityCheckScheduled = false
+            self.evaluateMenuBarVisibility()
+        }
+    }
+
+    private func evaluateMenuBarVisibility() {
+        let hidden = statusItemIsBehindNotch()
+        guard hidden != dockFallbackActive else { return }
+        dockFallbackActive = hidden
+        let what = hidden ? "hidden behind notch, falling back to Dock" : "visible, leaving Dock"
+        FileHandle.standardError.write(Data("[Paragonday] status item \(what)\n".utf8))
+
+        applyActivationPolicy()
+        update()
+
+        if !hidden && isExplainingHiddenItem {
+            NSApp.abortModal()  // the explanation on screen no longer applies
+        }
+        if hidden && !didExplainHiddenItem {
+            didExplainHiddenItem = true
+            // Deferred through the run loop, not DispatchQueue.main: a modal
+            // alert run from inside a main-queue block stalls that queue (and
+            // with it the visibility checks and API callbacks) until dismissed.
+            perform(#selector(explainHiddenItem), with: nil, afterDelay: 0,
+                    inModes: [.common])
+        }
+    }
+
+    /// The app is normally a Dock-less agent. It shows in the Dock only while
+    /// something needs the user's attention there: the location permission
+    /// prompt, or standing in for a status item the menu bar has no room for.
+    private func applyActivationPolicy() {
+        let policy: NSApplication.ActivationPolicy =
+            (dockFallbackActive || awaitingPermissionPrompt) ? .regular : .accessory
+        if NSApp.activationPolicy() != policy {
+            NSApp.setActivationPolicy(policy)
+        }
+    }
+
+    @objc private func explainHiddenItem() {
+        guard dockFallbackActive, !isExplainingHiddenItem else { return }
+        isExplainingHiddenItem = true
+        defer { isExplainingHiddenItem = false }
+
+        let alert = NSAlert()
+        alert.messageText = "Paragonday is running, but there’s no room for it in the menu bar"
+        alert.informativeText = [
+            "Your menu bar is full, so macOS has placed Paragonday behind the camera notch, where it can’t be seen or clicked.",
+            "To make room, quit a menu bar app you aren’t using, or hold ⌘ and drag an icon out of the menu bar. Paragonday moves back to the menu bar by itself as soon as it fits.",
+            "Until then it stays in the Dock: the badge shows the current reading, and right-clicking the icon opens the Paragonday menu.",
+        ].joined(separator: "\n\n")
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    /// The status-item menu, for the Dock icon. The Dock supplies its own Quit.
+    func dockMenu() -> NSMenu? {
+        let dock = NSMenu()
+        dock.autoenablesItems = false
+        for item in menu.items where item !== quitItem {
+            if let copy = item.copy() as? NSMenuItem {
+                dock.addItem(copy)
+            }
+        }
+        return dock
+    }
+
+    /// The app was opened again while already running (Finder, Spotlight, or a
+    /// click on its Dock icon). If the status item can't be seen, say why
+    /// instead of appearing to do nothing.
+    func handleReopen() {
+        let alreadyExplained = didExplainHiddenItem
+        evaluateMenuBarVisibility()  // explains by itself the first time
+        if alreadyExplained {
+            explainHiddenItem()
+        }
     }
 
     // MARK: - Location
@@ -202,11 +339,13 @@ final class ParagondayController: NSObject, CLLocationManagerDelegate {
         switch status {
         case .notDetermined:
             locationStatus = "Awaiting permission…"
-            NSApp.setActivationPolicy(.regular)
+            awaitingPermissionPrompt = true
+            applyActivationPolicy()
             NSApp.activate(ignoringOtherApps: true)
             locationManager.requestWhenInUseAuthorization()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) {
-                NSApp.setActivationPolicy(.accessory)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                self?.awaitingPermissionPrompt = false
+                self?.applyActivationPolicy()
             }
         case .denied, .restricted:
             locationStatus = "Location denied — enable in System Settings"
@@ -309,6 +448,8 @@ final class ParagondayController: NSObject, CLLocationManagerDelegate {
         if let button = statusItem.button {
             button.title = display
         }
+        // While the status item is hidden, the Dock badge carries the reading.
+        NSApp.dockTile.badgeLabel = dockFallbackActive ? computeBadge(now: now, coord: coord) : nil
 
         let lat = coord?.latitude.description ?? "nil"
         let lon = coord?.longitude.description ?? "nil"
@@ -317,7 +458,7 @@ final class ParagondayController: NSObject, CLLocationManagerDelegate {
         let auth = locationManager.authorizationStatus.rawValue
         let src = solarWindow?.source ?? "none"
         FileHandle.standardError.write(
-            Data("[Paragonday] \(ts) auth=\(auth) lat=\(lat) lon=\(lon) phase=\(String(describing: phase)) src=\(src) display=\(display)\n".utf8)
+            Data("[Paragonday] \(ts) auth=\(auth) lat=\(lat) lon=\(lon) phase=\(String(describing: phase)) src=\(src) menubar=\(dockFallbackActive ? "hidden" : "ok") display=\(display)\n".utf8)
         )
     }
 
@@ -423,6 +564,20 @@ final class ParagondayController: NSObject, CLLocationManagerDelegate {
         case .afterSunset:
             return "\(signedHM(seconds: now.timeIntervalSince(win.tomorrowSunrise), positive: false)) tilrise"
         }
+    }
+
+    /// The countdown on its own ("−2:41"), short enough for a Dock badge.
+    private func computeBadge(now: Date, coord: CLLocationCoordinate2D?) -> String? {
+        guard coord != nil, let win = solarWindow, let phase = currentPhase(now: now) else {
+            return nil
+        }
+        let target: Date
+        switch phase {
+        case .daytime:       target = win.todaySunset
+        case .beforeSunrise: target = win.todaySunrise
+        case .afterSunset:   target = win.tomorrowSunrise
+        }
+        return signedHM(seconds: now.timeIntervalSince(target), positive: false)
     }
 
     /// Format seconds as "+H:MM" or "−H:MM" (Unicode minus).
